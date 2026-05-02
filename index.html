@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gojo Satoru — Hollow Purple AR</title>
+<!-- MediaPipe Libraries -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@900&family=Noto+Sans+JP:wght@300;700&display=swap');
+
+  *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+  :root {
+    --blue: #00aaff;
+    --blue-glow: #0066ff;
+    --red: #ff2200;
+    --red-glow: #ff6600;
+    --purple: #aa00ff;
+    --purple-bright: #cc44ff;
+    --purple-electric: #ff00ff;
+    --bg: #000005;
+  }
+
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--bg);
+    overflow: hidden;
+    font-family: 'Noto Sans JP', sans-serif;
+    user-select: none;
+  }
+
+  #video-container {
+    position: fixed; inset: 0; z-index: 0;
+    width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: #000;
+  }
+
+  video#input-video {
+    display: none;
+  }
+
+  canvas#output-canvas {
+    width: 100%; height: 100%;
+    /* No scale here, we flip in JS */
+  }
+
+  #ui-layer {
+    position: fixed; inset: 0; z-index: 10;
+    pointer-events: none;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: space-between;
+    padding: 40px;
+  }
+
+  #title {
+    font-family: 'Cinzel Decorative', serif;
+    font-size: clamp(1.5rem, 5vw, 3.5rem);
+    letter-spacing: 0.4em;
+    color: rgba(255,255,255,0.15);
+    text-transform: uppercase;
+    transition: all 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+    text-shadow: 0 0 20px rgba(255,255,255,0.05);
+  }
+  #title.active-purple { 
+    color: var(--purple-bright); 
+    text-shadow: 0 0 60px var(--purple), 0 0 120px var(--purple-electric); 
+    animation: pulseTitle 0.4s infinite alternate; 
+    letter-spacing: 0.6em;
+  }
+
+  @keyframes pulseTitle { from { opacity: 0.8; } to { opacity: 1; transform: scale(1.05); } }
+
+  #instruction {
+    text-align: center;
+    color: rgba(255,255,255,0.4);
+    font-size: 0.8rem;
+    letter-spacing: 0.3em;
+    text-transform: uppercase;
+    background: rgba(0,0,0,0.5);
+    padding: 15px 30px;
+    border-radius: 50px;
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.1);
+  }
+
+  /* EXPLOSION OVERLAYS */
+  #explosion-canvas {
+    position: fixed; inset: 0; z-index: 50;
+    pointer-events: none;
+    width: 100%; height: 100%;
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+
+  #lightning-svg {
+    position: fixed; inset: 0; z-index: 40;
+    pointer-events: none;
+    width: 100%; height: 100%;
+    opacity: 0;
+  }
+
+  #flash {
+    position: fixed; inset: 0; z-index: 60;
+    background: white;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .shockwave {
+    position: fixed;
+    border-radius: 50%;
+    border: 4px solid var(--purple-electric);
+    pointer-events: none;
+    z-index: 45;
+    animation: shockExpand 1.5s ease-out forwards;
+    transform: translate(-50%, -50%);
+  }
+  @keyframes shockExpand {
+    from { width: 0; height: 0; opacity: 1; border-width: 20px; }
+    to   { width: 400vmax; height: 400vmax; opacity: 0; border-width: 0; }
+  }
+
+  #loading-overlay {
+    position: fixed; inset: 0; z-index: 100;
+    background: var(--bg);
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    color: white;
+    transition: opacity 0.8s;
+  }
+  .loader {
+    width: 50px; height: 50px;
+    border: 3px solid rgba(255,255,255,0.1);
+    border-top-color: var(--purple-bright);
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+    margin-bottom: 20px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<div id="loading-overlay">
+  <div class="loader"></div>
+  <div style="font-family: 'Cinzel Decorative'; letter-spacing: 0.3em;">INITIALIZING AR...</div>
+</div>
+
+<div id="video-container">
+  <video id="input-video" playsinline autoplay></video>
+  <canvas id="output-canvas"></canvas>
+</div>
+
+<canvas id="explosion-canvas"></canvas>
+<svg id="lightning-svg"></svg>
+<div id="flash"></div>
+
+<div id="ui-layer">
+  <div id="title">SATORU GOJO</div>
+  <div id="instruction">RAISE HANDS TO CHARGE • BRING TOGETHER TO MERGE</div>
+</div>
+
+<script>
+// ─── STATE ──────────────────────────────────────────────────────────
+let rightCharge = 0, leftCharge = 0;
+let rightHandPos = null, leftHandPos = null;
+let expRunning = false;
+let lastMergeTime = 0;
+
+// ─── CANVAS SETUP ───────────────────────────────────────────────────
+const videoElement = document.getElementById('input-video');
+const canvasElement = document.getElementById('output-canvas');
+const canvasCtx = canvasElement.getContext('2d');
+const expCanvas = document.getElementById('explosion-canvas');
+const expCtx = expCanvas.getContext('2d');
+const lightningSvg = document.getElementById('lightning-svg');
+const flashEl = document.getElementById('flash');
+const titleEl = document.getElementById('title');
+const loadingOverlay = document.getElementById('loading-overlay');
+
+function resize() {
+  canvasElement.width = window.innerWidth;
+  canvasElement.height = window.innerHeight;
+  expCanvas.width = window.innerWidth;
+  expCanvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── ORB RENDERER ──────────────────────────────────────────────────
+function createOrbLogic(type) {
+  let particles = [];
+  
+  function spawnParticle(cx, cy, r, charge) {
+    const angle = Math.random() * Math.PI * 2;
+    const isBlue = type === 'blue';
+    
+    if (isBlue) {
+      // BLUE: Convergence (Inward)
+      const dist = r * (1.5 + Math.random());
+      particles.push({
+        x: cx + Math.cos(angle) * dist,
+        y: cy + Math.sin(angle) * dist,
+        vx: 0, vy: 0,
+        targetX: cx, targetY: cy,
+        life: 1, decay: 0.02 + Math.random() * 0.02,
+        r: 1 + Math.random() * 3,
+        type: 'in'
+      });
+    } else {
+      // RED: Divergence (Outward)
+      const dist = r * 0.2;
+      particles.push({
+        x: cx + Math.cos(angle) * dist,
+        y: cy + Math.sin(angle) * dist,
+        vx: Math.cos(angle) * (2 + Math.random() * 5),
+        vy: Math.sin(angle) * (2 + Math.random() * 5),
+        life: 1, decay: 0.03 + Math.random() * 0.03,
+        r: 2 + Math.random() * 4,
+        type: 'out'
+      });
+    }
+  }
+
+  return {
+    draw(ctx, cx, cy, charge, colorConfig) {
+      if (charge <= 0.01) return;
+
+      const r = (window.innerWidth * 0.07) * (0.4 + charge * 0.6);
+      const isBlue = type === 'blue';
+      
+      // Determine colors
+      let rgb = colorConfig.rgb;
+      let bright = colorConfig.bright;
+      let mid = colorConfig.mid;
+
+      if (colorConfig.transition) {
+        const factor = colorConfig.transition.factor;
+        const purple = { rgb: '170,0,255', bright: '200,68,255', mid: '150,0,255' };
+        const mix = (c1, c2, f) => c1.split(',').map((v, i) => Math.round(Number(v) + (Number(c2.split(',')[i]) - Number(v)) * f)).join(',');
+        rgb = mix(rgb, purple.rgb, factor);
+        bright = mix(bright, purple.bright, factor);
+        mid = mix(mid, purple.mid, factor);
+      }
+
+      // Aura (Big Pulse)
+      const pulse = 1 + Math.sin(Date.now() * 0.01) * 0.1;
+      const auraGrad = ctx.createRadialGradient(cx, cy, r * 0.5, cx, cy, r * 3 * pulse);
+      auraGrad.addColorStop(0, `rgba(${mid},${0.2 * charge})`);
+      auraGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath(); ctx.arc(cx, cy, r * 3 * pulse, 0, Math.PI * 2); ctx.fill();
+
+      // Energy Rings
+      ctx.save();
+      ctx.strokeStyle = `rgba(${bright},${0.4 * charge})`;
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 2; i++) {
+        const ringR = r * (1.2 + i * 0.4) + Math.sin(Date.now()*0.005 + i)*10;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, ringR, ringR * 0.4, (Date.now()*0.001 + i*Math.PI/2), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Main glow
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * 1.5);
+      grad.addColorStop(0, `rgba(${bright},${0.8 * charge})`);
+      grad.addColorStop(0.4, `rgba(${mid},${0.5 * charge})`);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(cx, cy, r * 1.5, 0, Math.PI * 2); ctx.fill();
+
+      // Core
+      ctx.fillStyle = `rgba(255,255,255,${0.9 * charge})`;
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.3, 0, Math.PI * 2); ctx.fill();
+
+      // Particles
+      if (Math.random() < charge * 0.9) spawnParticle(cx, cy, r, charge);
+      
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      particles.forEach((p, i) => {
+        if (p.type === 'in') {
+          const dx = p.targetX - p.x;
+          const dy = p.targetY - p.y;
+          p.x += dx * 0.15;
+          p.y += dy * 0.15;
+          if (Math.abs(dx) < 2 && Math.abs(dy) < 2) p.life = 0;
+        } else {
+          p.x += p.vx; p.y += p.vy;
+        }
+        
+        p.life -= p.decay;
+        if (p.life <= 0) { particles.splice(i, 1); return; }
+
+        ctx.fillStyle = `rgba(${bright},${p.life * charge})`;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      });
+      ctx.restore();
+    },
+    reset() { particles = []; }
+  };
+}
+
+const orbBlue = createOrbLogic('blue');
+const orbRed = createOrbLogic('red');
+
+function drawPurpleMass(ctx, cx, cy, baseSize, intensity) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  
+  // Growth Logic
+  const time = (Date.now() / 1000) % 100;
+  const growth = 1 + Math.pow(Math.sin(time * 5) * 0.5 + 0.5, 2) * 2;
+  const size = baseSize * growth;
+
+  // Chaotic vibration
+  const ox = (Math.random() - 0.5) * 25 * intensity;
+  const oy = (Math.random() - 0.5) * 25 * intensity;
+  
+  // Outer Haze
+  const hazeGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 4);
+  hazeGrad.addColorStop(0, `rgba(150, 0, 255, ${0.4 * intensity})`);
+  hazeGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = hazeGrad;
+  ctx.beginPath(); ctx.arc(cx, cy, size * 4, 0, Math.PI * 2); ctx.fill();
+
+  // Main mass
+  const grad = ctx.createRadialGradient(cx + ox, cy + oy, 0, cx + ox, cy + oy, size * 2);
+  grad.addColorStop(0, `rgba(255, 255, 255, ${0.95 * intensity})`);
+  grad.addColorStop(0.2, `rgba(220, 100, 255, ${0.9 * intensity})`);
+  grad.addColorStop(0.5, `rgba(130, 0, 255, ${0.7 * intensity})`);
+  grad.addColorStop(0.8, `rgba(60, 0, 150, ${0.5 * intensity})`);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(cx + ox, cy + oy, size * 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Reality Distortion Rings
+  ctx.strokeStyle = `rgba(255, 255, 255, ${0.6 * intensity})`;
+  ctx.lineWidth = 3;
+  for(let i=0; i<3; i++) {
+    const rr = size * (1.5 + i * 0.5) * (1 + Math.sin(time*10 + i)*0.1);
+    ctx.beginPath();
+    ctx.arc(cx, cy, rr, 0, Math.PI*2);
+    ctx.stroke();
+  }
+
+  // Static/Cracks effect
+  ctx.strokeStyle = `rgba(255, 255, 255, ${0.4 * intensity})`;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 5; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r1 = size * 0.5, r2 = size * 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a)*r1, cy + Math.sin(a)*r1);
+    ctx.lineTo(cx + Math.cos(a)*r2 + (Math.random()-0.5)*50, cy + Math.sin(a)*r2 + (Math.random()-0.5)*50);
+    ctx.stroke();
+  }
+  
+  ctx.restore();
+}
+
+// ─── MEDIAPIPE HANDS ────────────────────────────────────────────────
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+
+hands.onResults(onResults);
+
+function onResults(results) {
+  const canvasW = canvasElement.width;
+  const canvasH = canvasElement.height;
+  const videoW = results.image.width;
+  const videoH = results.image.height;
+
+  // Calculate 'cover' dimensions
+  const canvasAspect = canvasW / canvasH;
+  const videoAspect = videoW / videoH;
+  let drawW, drawH, offsetX = 0, offsetY = 0;
+
+  if (canvasAspect > videoAspect) {
+    drawW = canvasW;
+    drawH = canvasW / videoAspect;
+    offsetY = (canvasH - drawH) / 2;
+  } else {
+    drawH = canvasH;
+    drawW = canvasH * videoAspect;
+    offsetX = (canvasW - drawW) / 2;
+  }
+
+  // Draw mirror video frame
+  canvasCtx.save();
+  canvasCtx.clearRect(0, 0, canvasW, canvasH);
+  canvasCtx.translate(canvasW, 0);
+  canvasCtx.scale(-1, 1);
+  canvasCtx.drawImage(results.image, -offsetX, offsetY, drawW, drawH);
+  canvasCtx.restore();
+
+  let detectedRight = false, detectedLeft = false;
+
+  if (results.multiHandLandmarks && results.multiHandedness) {
+    for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+      const landmarks = results.multiHandLandmarks[i];
+      const handedness = results.multiHandedness[i].label; 
+      
+      const palm = landmarks[9];
+      // Map normalized coordinates to the actual drawn video area
+      // MediaPipe coords are 0-1 relative to the video frame
+      // We flip X because the video is mirrored
+      const cx = (1 - palm.x) * drawW - offsetX;
+      const cy = palm.y * drawH + offsetY;
+
+      if (handedness === 'Left') { // USER RIGHT HAND
+        rightHandPos = { x: cx, y: cy };
+        detectedRight = true;
+        rightCharge = Math.min(1, rightCharge + 0.04); // FASTER CHARGING
+      } else { // USER LEFT HAND
+        leftHandPos = { x: cx, y: cy };
+        detectedLeft = true;
+        leftCharge = Math.min(1, leftCharge + 0.04); // FASTER CHARGING
+      }
+    }
+  }
+
+  if (!detectedRight) rightCharge = Math.max(0, rightCharge - 0.02);
+  if (!detectedLeft) leftCharge = Math.max(0, leftCharge - 0.02);
+
+  // Calculate Merge Transition & Snap
+  let mergeFactor = 0;
+  if (rightHandPos && leftHandPos && rightCharge > 0.7 && leftCharge > 0.7) {
+    const dist = Math.hypot(rightHandPos.x - leftHandPos.x, rightHandPos.y - leftHandPos.y);
+    const preMergeDist = canvasElement.width * 0.5;
+    const threshold = canvasElement.width * 0.1;
+    
+    mergeFactor = Math.max(0, Math.min(1, (preMergeDist - dist) / (preMergeDist - threshold)));
+    
+    const midX = (rightHandPos.x + leftHandPos.x) / 2;
+    const midY = (rightHandPos.y + leftHandPos.y) / 2;
+
+    if (dist < threshold) {
+      // FUSED STATE: One single purple mass
+      const fuseTime = Date.now();
+      if (!expRunning) {
+        lastMergeTime = fuseTime;
+        expRunning = true; // Lock
+      }
+      
+      const elapsed = Date.now() - lastMergeTime;
+      const growthFactor = Math.min(1.5, elapsed / 1000);
+      drawPurpleMass(canvasCtx, midX, midY, canvasElement.width * 0.08 * (1 + growthFactor * 3), 1);
+      
+      if (elapsed > 1200) { // BLAST after 1.2s of growth
+        triggerHollowPurple(midX, midY);
+      }
+    } else {
+      // MERGING STATE: Orbs lean towards center
+      const blueCfg = { rgb: '0,150,255', bright: '100,180,255', mid: '0,100,255', transition: { factor: mergeFactor } };
+      const redCfg = { rgb: '255,60,0', bright: '255,140,80', mid: '255,40,0', transition: { factor: mergeFactor } };
+
+      const bx = rightHandPos.x + (midX - rightHandPos.x) * mergeFactor;
+      const by = rightHandPos.y + (midY - rightHandPos.y) * mergeFactor;
+      const rx = leftHandPos.x + (midX - leftHandPos.x) * mergeFactor;
+      const ry = leftHandPos.y + (midY - leftHandPos.y) * mergeFactor;
+
+      orbBlue.draw(canvasCtx, bx, by, rightCharge, blueCfg);
+      orbRed.draw(canvasCtx, rx, ry, leftCharge, redCfg);
+    }
+  } else {
+    // NORMAL CHARGING STATE
+    if (rightHandPos) orbBlue.draw(canvasCtx, rightHandPos.x, rightHandPos.y, rightCharge, { rgb: '0,150,255', bright: '100,180,255', mid: '0,100,255' });
+    if (leftHandPos) orbRed.draw(canvasCtx, leftHandPos.x, leftHandPos.y, leftCharge, { rgb: '255,60,0', bright: '255,140,80', mid: '255,40,0' });
+  }
+}
+
+// ─── EXPLOSION LOGIC ────────────────────────────────────────────────
+let expParticles = [];
+
+function triggerHollowPurple(cx, cy) {
+  if (expRunning) return;
+  expRunning = true;
+  expCanvas.style.opacity = '1';
+
+  // shockwave
+  const sw = document.createElement('div');
+  sw.className = 'shockwave';
+  sw.style.left = cx + 'px';
+  sw.style.top  = cy + 'px';
+  document.body.appendChild(sw);
+  setTimeout(() => sw.remove(), 1500);
+
+  // flash
+  flashEl.style.opacity = '1';
+  flashEl.style.transition = 'opacity 0s';
+  requestAnimationFrame(() => {
+    flashEl.style.transition = 'opacity 1s ease-out';
+    flashEl.style.opacity = '0';
+  });
+
+  titleEl.textContent = 'HOLLOW PURPLE';
+  titleEl.className = 'active-purple';
+
+  animateExplosion(cx, cy, Date.now());
+}
+
+function animateExplosion(cx, cy, startTime) {
+  const now = Date.now();
+  const t = (now - startTime) / 1000;
+  const W = expCanvas.width, H = expCanvas.height;
+
+  expCtx.clearRect(0,0,W,H);
+
+  // Haze
+  const hazeAlpha = Math.max(0, 0.7 - t*0.2);
+  const haze = expCtx.createRadialGradient(cx,cy,0,cx,cy,W*0.8);
+  haze.addColorStop(0, `rgba(180,0,255,${hazeAlpha})`);
+  haze.addColorStop(1, 'rgba(0,0,0,0)');
+  expCtx.fillStyle = haze;
+  expCtx.fillRect(0,0,W,H);
+
+  // Lightning
+  if (t < 1.5 && Math.random() < 0.4) drawLightningEffect(cx, cy);
+
+  // Particles
+  if (t < 1.2) {
+    for (let i = 0; i < 10; i++) {
+      const angle = Math.random()*Math.PI*2;
+      const speed = 5 + Math.random()*15;
+      expParticles.push({
+        x: cx, y: cy,
+        vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed,
+        life: 1, decay: 0.005 + Math.random()*0.015,
+        r: 5 + Math.random()*20,
+        col: [180 + Math.random()*75, 50 + Math.random()*100, 255]
+      });
+    }
+  }
+
+  expCtx.save();
+  expCtx.globalCompositeOperation = 'lighter';
+  expParticles.forEach((p, i) => {
+    p.x += p.vx; p.y += p.vy; p.life -= p.decay;
+    if (p.life <= 0) { expParticles.splice(i,1); return; }
+    const pg = expCtx.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r*4);
+    pg.addColorStop(0, `rgba(255,255,255,${p.life})`);
+    pg.addColorStop(0.2, `rgba(${p.col[0]},${p.col[1]},${p.col[2]},${p.life})`);
+    pg.addColorStop(1, 'rgba(0,0,0,0)');
+    expCtx.beginPath(); expCtx.arc(p.x,p.y,p.r*4,0,Math.PI*2);
+    expCtx.fillStyle = pg; expCtx.fill();
+  });
+  expCtx.restore();
+
+  if (t > 4.5) {
+    expRunning = false;
+    expParticles = [];
+    expCanvas.style.opacity = '0';
+    lightningSvg.innerHTML = '';
+    titleEl.textContent = 'SATORU GOJO';
+    titleEl.className = '';
+    rightCharge = 0; leftCharge = 0;
+    return;
+  }
+  requestAnimationFrame(() => animateExplosion(cx, cy, startTime));
+}
+
+function drawLightningEffect(cx, cy) {
+  lightningSvg.innerHTML = '';
+  lightningSvg.style.opacity = '1';
+  const colors = ['#cc00ff','#ffffff','#9900ff'];
+  for (let i = 0; i < 12; i++) {
+    const angle = Math.random()*Math.PI*2;
+    const dist = 100 + Math.random()*window.innerWidth;
+    const color = colors[Math.floor(Math.random()*colors.length)];
+    const x2 = cx + Math.cos(angle)*dist;
+    const y2 = cy + Math.sin(angle)*dist;
+    
+    const path = document.createElementNS('http://www.w3.org/2000/svg','path');
+    let d = `M${cx},${cy}`;
+    let px = cx, py = cy;
+    for(let j=0; j<5; j++) {
+      px = px + (x2-cx)/5 + (Math.random()-0.5)*100;
+      py = py + (y2-cy)/5 + (Math.random()-0.5)*100;
+      d += ` L${px},${py}`;
+    }
+    path.setAttribute('d', d);
+    path.setAttribute('stroke', color);
+    path.setAttribute('stroke-width', 2 + Math.random()*4);
+    path.setAttribute('fill', 'none');
+    lightningSvg.appendChild(path);
+  }
+  setTimeout(() => { lightningSvg.style.opacity = '0'; }, 100);
+}
+
+// ─── CAMERA SETUP ───────────────────────────────────────────────────
+const camera = new Camera(videoElement, {
+  onFrame: async () => {
+    await hands.send({image: videoElement});
+  },
+  width: 1280,
+  height: 720
+});
+
+async function init() {
+  try {
+    await camera.start();
+    loadingOverlay.style.opacity = '0';
+    setTimeout(() => loadingOverlay.remove(), 800);
+  } catch (e) {
+    alert("Camera access denied or error: " + e.message);
+  }
+}
+init();
+</script>
+</body>
+</html>
